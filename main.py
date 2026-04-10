@@ -7,6 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.agent import KnowledgeBaseAgent
+from src.chunking import RecursiveChunker
 from src.embeddings import (
     EMBEDDING_PROVIDER_ENV,
     LOCAL_EMBEDDING_MODEL,
@@ -18,6 +19,8 @@ from src.embeddings import (
 from src.models import Document
 from src.store import EmbeddingStore
 
+MAX_CHUNK_CHARS = 2000  # Safe limit for OpenAI embedding (8192 tokens ~ 6000 chars for Vietnamese)
+
 SAMPLE_FILES = [
     "data/python_intro.txt",
     "data/vector_store_notes.md",
@@ -25,6 +28,7 @@ SAMPLE_FILES = [
     "data/customer_support_playbook.txt",
     "data/chunking_experiment_report.md",
     "data/vi_retrieval_notes.md",
+    "data/tatden_ngotatto.md",
 ]
 
 
@@ -56,72 +60,125 @@ def load_documents_from_files(file_paths: list[str]) -> list[Document]:
     return documents
 
 
-def demo_llm(prompt: str) -> str:
-    """A simple mock LLM for manual RAG testing."""
-    preview = prompt[:400].replace("\n", " ")
-    return f"[DEMO LLM] Generated answer from prompt preview: {preview}..."
+def create_openai_llm():
+    """Create a real OpenAI LLM function for answering questions."""
+    from openai import OpenAI
+    client = OpenAI()
+
+    def openai_llm(prompt: str) -> str:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": "Bạn là trợ lý AI thông minh. Trả lời câu hỏi dựa trên ngữ cảnh được cung cấp. Trả lời bằng tiếng Việt nếu câu hỏi bằng tiếng Việt."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.3,
+            max_tokens=1000,
+        )
+        return response.choices[0].message.content
+    return openai_llm
 
 
-def run_manual_demo(question: str | None = None, sample_files: list[str] | None = None) -> int:
-    files = sample_files or SAMPLE_FILES
-    query = question or "Summarize the key information from the loaded files."
-
-    print("=== Manual File Test ===")
-    print("Accepted file types: .md, .txt")
-    print("Input file list:")
-    for file_path in files:
-        print(f"  - {file_path}")
-
-    docs = load_documents_from_files(files)
-    if not docs:
-        print("\nNo valid input files were loaded.")
-        print("Create files matching the sample paths above, then rerun:")
-        print("  python3 main.py")
-        return 1
-
-    print(f"\nLoaded {len(docs)} documents")
-    for doc in docs:
-        print(f"  - {doc.id}: {doc.metadata['source']}")
-
+def setup_store_and_agent():
+    """Load documents, create embeddings, and set up the agent ONCE."""
     load_dotenv(override=False)
-    provider = os.getenv(EMBEDDING_PROVIDER_ENV, "mock").strip().lower()
-    if provider == "local":
-        try:
-            embedder = LocalEmbedder(model_name=os.getenv("LOCAL_EMBEDDING_MODEL", LOCAL_EMBEDDING_MODEL))
-        except Exception:
-            embedder = _mock_embed
-    elif provider == "openai":
-        try:
-            embedder = OpenAIEmbedder(model_name=os.getenv("OPENAI_EMBEDDING_MODEL", OPENAI_EMBEDDING_MODEL))
-        except Exception:
-            embedder = _mock_embed
+
+    print("📂 Đang nạp tài liệu...")
+    raw_docs = load_documents_from_files(SAMPLE_FILES)
+    if not raw_docs:
+        print("❌ Không tìm thấy tài liệu nào.")
+        return None, None
+
+    # Chunk large documents to stay within OpenAI token limits
+    chunker = RecursiveChunker(chunk_size=MAX_CHUNK_CHARS)
+    docs = []
+    for doc in raw_docs:
+        if len(doc.content) > MAX_CHUNK_CHARS:
+            chunks = chunker.chunk(doc.content)
+            print(f"  ✅ {doc.id} ({len(doc.content)} ký tự) → chia thành {len(chunks)} chunks")
+            for j, chunk in enumerate(chunks):
+                docs.append(Document(
+                    id=f"{doc.id}_chunk_{j}",
+                    content=chunk,
+                    metadata={**doc.metadata, "doc_id": doc.id, "chunk_index": j},
+                ))
+        else:
+            print(f"  ✅ {doc.id} ({len(doc.content)} ký tự)")
+            docs.append(doc)
+
+    # Use OpenAI embeddings if API key is available, otherwise fall back to mock
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if api_key:
+        print("\n🔗 Sử dụng OpenAI Embedding (text-embedding-3-small)...")
+        embedder = OpenAIEmbedder(
+            model_name=os.getenv("OPENAI_EMBEDDING_MODEL", OPENAI_EMBEDDING_MODEL)
+        )
+        llm_fn = create_openai_llm()
+        print("🧠 Sử dụng GPT-4o-mini để trả lời câu hỏi.")
     else:
+        print("\n⚠️  Không tìm thấy OPENAI_API_KEY. Sử dụng MockEmbedder (kết quả sẽ ngẫu nhiên).")
         embedder = _mock_embed
+        llm_fn = lambda prompt: f"[DEMO] {prompt[:300]}..."
 
-    print(f"\nEmbedding backend: {getattr(embedder, '_backend_name', embedder.__class__.__name__)}")
-
-    store = EmbeddingStore(collection_name="manual_test_store", embedding_fn=embedder)
+    print("\n⏳ Đang tạo embeddings cho tài liệu (có thể mất vài giây)...")
+    store = EmbeddingStore(collection_name="interactive_store", embedding_fn=embedder)
     store.add_documents(docs)
+    print(f"✅ Đã nạp {store.get_collection_size()} tài liệu vào vector store.\n")
 
-    print(f"\nStored {store.get_collection_size()} documents in EmbeddingStore")
-    print("\n=== EmbeddingStore Search Test ===")
-    print(f"Query: {query}")
-    search_results = store.search(query, top_k=3)
-    for index, result in enumerate(search_results, start=1):
-        print(f"{index}. score={result['score']:.3f} source={result['metadata'].get('source')}")
-        print(f"   content preview: {result['content'][:120].replace(chr(10), ' ')}...")
+    agent = KnowledgeBaseAgent(store=store, llm_fn=llm_fn)
+    return store, agent
 
-    print("\n=== KnowledgeBaseAgent Test ===")
-    agent = KnowledgeBaseAgent(store=store, llm_fn=demo_llm)
-    print(f"Question: {query}")
-    print("Agent answer:")
-    print(agent.answer(query, top_k=3))
-    return 0
+
+def run_query(store, agent, question: str):
+    """Run a single query and display results."""
+    print(f"\n🔍 Đang tìm kiếm: \"{question}\"")
+    search_results = store.search(question, top_k=3)
+
+    print("\n📄 Top-3 kết quả tìm kiếm:")
+    for i, result in enumerate(search_results, start=1):
+        source = result['metadata'].get('source', 'N/A')
+        preview = result['content'][:150].replace('\n', ' ')
+        print(f"  {i}. [score={result['score']:.4f}] {source}")
+        print(f"     {preview}...")
+
+    print("\n💬 Câu trả lời:")
+    answer = agent.answer(question, top_k=3)
+    print(answer)
 
 
 def main() -> int:
-    question = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else None
-    return run_manual_demo(question=question)
+    print("\n" + "=" * 50)
+    print("🤖 CHẾ ĐỘ HỎI ĐÁP TƯƠNG TÁC (RAG DEMO)")
+    print("=" * 50)
+
+    store, agent = setup_store_and_agent()
+    if not store:
+        return 1
+
+    print("Bạn có thể nhập câu hỏi để thử tìm kiếm trên dữ liệu đã nạp.")
+    print("Gõ 'exit' hoặc 'quit' để thoát chương trình.\n")
+
+    while True:
+        try:
+            user_input = input("❓ Nhập câu hỏi của bạn: ").strip()
+
+            if not user_input:
+                continue
+
+            if user_input.lower() in ['exit', 'quit']:
+                print("\nCảm ơn bạn đã sử dụng hệ thống. Tạm biệt! 👋")
+                break
+
+            run_query(store, agent, user_input)
+            print("\n" + "-" * 50)
+
+        except KeyboardInterrupt:
+            print("\n\nĐã ngắt chương trình. Tạm biệt! 👋")
+            break
+        except Exception as e:
+            print(f"❌ Có lỗi xảy ra: {e}")
+
+    return 0
 
 
 if __name__ == "__main__":

@@ -25,6 +25,10 @@ class MockEmbedder:
         norm = math.sqrt(sum(value * value for value in vector)) or 1.0
         return [value / norm for value in vector]
 
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Batch process embeddings (simulated for mock)."""
+        return [self(text) for text in texts]
+
 
 class LocalEmbedder:
     """Sentence Transformers-backed local embedder."""
@@ -42,6 +46,11 @@ class LocalEmbedder:
             return embedding.tolist()
         return [float(value) for value in embedding]
 
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Batch process embeddings using Sentence Transformers."""
+        embeddings = self.model.encode(texts, normalize_embeddings=True)
+        return [e.tolist() if hasattr(e, "tolist") else [float(v) for v in e] for e in embeddings]
+
 
 class OpenAIEmbedder:
     """OpenAI embeddings API-backed embedder."""
@@ -54,8 +63,20 @@ class OpenAIEmbedder:
         self.client = OpenAI()
 
     def __call__(self, text: str) -> list[float]:
+        if len(text) > 30000: # Heuristic safety check (~8k-10k tokens)
+            print(f"⚠️  Warning: Input text for embedding is very long ({len(text)} chars). This might exceed API limits.")
+            
         response = self.client.embeddings.create(model=self.model_name, input=text)
         return [float(value) for value in response.data[0].embedding]
+
+    def embed_batch(self, texts: list[str], batch_size: int = 100) -> list[list[float]]:
+        """Batch process embeddings using OpenAI API."""
+        results = []
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            response = self.client.embeddings.create(model=self.model_name, input=batch)
+            results.extend([[float(v) for v in data.embedding] for data in response.data])
+        return results
 
 
 _mock_embed = MockEmbedder()
